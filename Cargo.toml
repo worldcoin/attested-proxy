@@ -25,6 +25,7 @@ attested-request-tower = { version = "0.1.1", path = "crates/attested-request-to
 anyhow = "1"
 arc-swap = "1.7"
 aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-credential-types = "1"
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"

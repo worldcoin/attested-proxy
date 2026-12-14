@@ -26,6 +26,8 @@ use rand::Rng as _;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+#[cfg(feature = "dynamodb")]
+mod aws_credentials;
 pub mod config;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb_replay;
@@ -83,11 +85,11 @@ pub async fn run(config: config::Config) -> anyhow::Result<()> {
     if let Some(url) = &config.replay_redis_url {
         verifier = verifier.replay_guard(redis_replay_guard(url, replay_timeout).await?);
     }
-    let mut _replay_table_checks = None;
+    let mut _credentials_refresh = None;
     if let Some(table) = &config.replay_dynamodb_table {
-        let (guard, checks) = dynamodb_replay_guard(table, replay_timeout).await?;
+        let (guard, refresh) = dynamodb_replay_guard(table, replay_timeout).await?;
         verifier = verifier.replay_guard(guard);
-        _replay_table_checks = Some(checks);
+        _credentials_refresh = Some(refresh);
     }
     let verifier = Arc::new(
         verifier
@@ -148,7 +150,6 @@ pub async fn run(config: config::Config) -> anyhow::Result<()> {
 
 #[cfg(feature = "redis")]
 async fn redis_replay_guard(url: &str, timeout: Duration) -> anyhow::Result<Arc<dyn ReplayGuard>> {
-    install_crypto_provider();
     let guard = redis_replay::RedisReplayGuard::connect(url, timeout)
         .await
         .context("connecting to the replay store")?;
@@ -164,18 +165,9 @@ async fn redis_replay_guard(_: &str, _: Duration) -> anyhow::Result<Arc<dyn Repl
     anyhow::bail!("replay tracking with Redis needs the `redis` feature")
 }
 
-/// Bounds loading the AWS configuration and each table check, which also waits for credentials.
+/// Bounds loading the AWS configuration and credentials, and the startup table check.
 #[cfg(feature = "dynamodb")]
-const DYNAMODB_CHECK_DEADLINE: Duration = Duration::from_secs(10);
-
-/// Credentials are refreshed this long before they expire. Comfortably longer than
-/// [`DYNAMODB_CHECK_INTERVAL`], so the periodic check refreshes them rather than a claim, whose
-/// deadline is far shorter.
-#[cfg(feature = "dynamodb")]
-const DYNAMODB_CREDENTIALS_BUFFER: Duration = Duration::from_mins(5);
-
-#[cfg(feature = "dynamodb")]
-const DYNAMODB_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+const DYNAMODB_STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "dynamodb")]
 async fn dynamodb_replay_guard(
@@ -183,42 +175,27 @@ async fn dynamodb_replay_guard(
     timeout: Duration,
 ) -> anyhow::Result<(Arc<dyn ReplayGuard>, AbortOnDropHandle<()>)> {
     let connect = async {
-        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .identity_cache(
-                aws_config::identity::IdentityCache::lazy()
-                    .buffer_time(DYNAMODB_CREDENTIALS_BUFFER)
-                    .build(),
-            )
-            .load()
-            .await;
-        let guard = dynamodb_replay::DynamoDbReplayGuard::new(
-            aws_sdk_dynamodb::Client::new(&aws),
-            table,
-            timeout,
+        let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let source = aws
+            .credentials_provider()
+            .context("no AWS credentials provider is configured")?;
+        let (credentials, refresh) =
+            aws_credentials::RefreshedCredentials::load(source, DYNAMODB_STARTUP_DEADLINE).await?;
+        let client = aws_sdk_dynamodb::Client::from_conf(
+            aws_sdk_dynamodb::config::Builder::from(&aws)
+                .credentials_provider(credentials)
+                .build(),
         );
-        guard.check_table(DYNAMODB_CHECK_DEADLINE).await?;
-        anyhow::Ok(guard)
+        let guard = dynamodb_replay::DynamoDbReplayGuard::new(client, table, timeout);
+        guard.check_table(DYNAMODB_STARTUP_DEADLINE).await?;
+        anyhow::Ok((guard, refresh))
     };
-    let guard = tokio::time::timeout(DYNAMODB_CHECK_DEADLINE, connect)
+    let (guard, refresh) = tokio::time::timeout(DYNAMODB_STARTUP_DEADLINE, connect)
         .await
         .context("timed out")
         .flatten()
         .with_context(|| format!("checking the replay table {table}"))?;
-    let checks = AbortOnDropHandle::new(tokio::spawn(keep_checking_table(
-        guard.clone(),
-        table.to_owned(),
-    )));
-    Ok((Arc::new(guard), checks))
-}
-
-#[cfg(feature = "dynamodb")]
-async fn keep_checking_table(guard: dynamodb_replay::DynamoDbReplayGuard, table: String) {
-    loop {
-        tokio::time::sleep(DYNAMODB_CHECK_INTERVAL).await;
-        if let Err(error) = guard.check_table(DYNAMODB_CHECK_DEADLINE).await {
-            tracing::warn!(error = format!("{error:#}"), table = %table, "replay table check failed");
-        }
-    }
+    Ok((Arc::new(guard), refresh))
 }
 
 #[cfg(not(feature = "dynamodb"))]
@@ -231,13 +208,6 @@ async fn dynamodb_replay_guard(
     _: Duration,
 ) -> anyhow::Result<(Arc<dyn ReplayGuard>, AbortOnDropHandle<()>)> {
     anyhow::bail!("replay tracking with DynamoDB needs the `dynamodb` feature")
-}
-
-/// Redis over TLS uses rustls' process default, which rustls cannot pick once the AWS SDK also
-/// enables aws-lc-rs. Keeps a provider already installed by an embedder.
-#[cfg(feature = "redis")]
-fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Identifies the sidecar to the JWKS endpoint. Some edges, such as AWS WAF's managed rules,
@@ -353,13 +323,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(user_agent, USER_AGENT);
-    }
-
-    #[cfg(feature = "redis")]
-    #[test]
-    fn redis_over_tls_has_a_crypto_provider() {
-        install_crypto_provider();
-        let _ = rustls::ClientConfig::builder();
     }
 
     #[test]

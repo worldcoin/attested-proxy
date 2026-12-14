@@ -208,9 +208,9 @@ that TTL has not removed yet. Claims are kept one minute past the acceptance win
 verification time and clock differences. Each claim is one conditional `PutItem` without SDK
 retries: a retry could find the first attempt's write and refuse its own request as a replay.
 Region, endpoint and credentials come from the standard AWS environment (`AWS_REGION`,
-`AWS_ENDPOINT_URL_DYNAMODB`, IRSA or EKS Pod Identity). The proxy rechecks the table every
-minute and refreshes credentials five minutes before they expire, so a refresh happens in that
-check rather than inside a claim's deadline; failed checks are logged at `warn`. TTL is not
+`AWS_ENDPOINT_URL_DYNAMODB`, IRSA or EKS Pod Identity). Credentials are refreshed in the
+background five minutes before they expire, so a claim never waits for them; failed refreshes
+are logged at `warn` and retried. TTL is not
 checked: without it, the table only grows. Every replica must write to the same
 Region: a condition is only atomic within one Region of a global table. The proxy needs
 `dynamodb:DescribeTable` and `dynamodb:PutItem`. A missing table, a different key or a denied
