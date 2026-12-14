@@ -14,7 +14,7 @@ RUN cargo build --release --locked \
 
 FROM scratch AS runtime
 
-# The JWKS and a `rediss://` replay store are reached over TLS.
+# The JWKS and the replay store (`rediss://` or DynamoDB) are reached over TLS.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /app/attested-proxy /usr/local/bin/attested-proxy
 

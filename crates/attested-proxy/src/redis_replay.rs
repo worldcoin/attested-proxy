@@ -22,6 +22,12 @@ impl RedisReplayGuard {
     /// Returns an error when the URL is invalid or the first connection fails.
     pub async fn connect(url: &str, timeout: Duration) -> redis::RedisResult<Self> {
         let client = redis::Client::open(url)?;
+        if matches!(
+            client.get_connection_info().addr(),
+            redis::ConnectionAddr::TcpTls { .. }
+        ) {
+            install_crypto_provider();
+        }
         let config = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(timeout))
             .set_response_timeout(Some(timeout));
@@ -31,6 +37,13 @@ impl RedisReplayGuard {
             timeout,
         })
     }
+}
+
+/// Redis over TLS uses rustls' process default, which rustls cannot pick when another
+/// dependency, such as the AWS SDK, enables a second provider. Keeps one already installed by an
+/// embedder.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 impl ReplayGuard for RedisReplayGuard {
@@ -53,5 +66,19 @@ impl ReplayGuard for RedisReplayGuard {
             let reply = tokio::time::timeout(self.timeout, claim).await??;
             Ok(reply.is_some())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connecting_over_tls_does_not_panic() {
+        let connect = RedisReplayGuard::connect("rediss://127.0.0.1:1", Duration::from_millis(50));
+        // An unreachable store is retried; only the absence of a panic matters here.
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(200), connect).await {
+            assert!(result.is_err());
+        }
     }
 }

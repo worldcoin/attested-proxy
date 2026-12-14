@@ -26,7 +26,11 @@ use rand::Rng as _;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+#[cfg(feature = "dynamodb")]
+mod aws_credentials;
 pub mod config;
+#[cfg(feature = "dynamodb")]
+pub mod dynamodb_replay;
 mod forward;
 mod issuers;
 #[cfg(feature = "redis")]
@@ -68,13 +72,24 @@ pub struct ProxySettings {
 ///
 /// Returns an error when configuration or local keys are invalid, or either listener fails.
 pub async fn run(config: config::Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.replay_redis_url.is_none() || config.replay_dynamodb_table.is_none(),
+        "configure one replay store, not both"
+    );
     let issuers::TrustedIssuers { tokens, health } = issuers::TrustedIssuers::new(&config)?;
     let mut verifier = Verifier::builder(tokens, &config.authority)
         .scheme(&config.scheme)
         .max_age(Duration::from_secs(config.max_age_secs))
         .max_future_skew(Duration::from_secs(config.max_future_skew_secs));
+    let replay_timeout = Duration::from_millis(config.replay_timeout_ms);
     if let Some(url) = &config.replay_redis_url {
-        verifier = verifier.replay_guard(replay_guard(url, config.replay_timeout_ms).await?);
+        verifier = verifier.replay_guard(redis_replay_guard(url, replay_timeout).await?);
+    }
+    let mut _credentials_refresh = None;
+    if let Some(table) = &config.replay_dynamodb_table {
+        let (guard, refresh) = dynamodb_replay_guard(table, replay_timeout).await?;
+        verifier = verifier.replay_guard(guard);
+        _credentials_refresh = Some(refresh);
     }
     let verifier = Arc::new(
         verifier
@@ -134,8 +149,8 @@ pub async fn run(config: config::Config) -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "redis")]
-async fn replay_guard(url: &str, timeout_ms: u64) -> anyhow::Result<Arc<dyn ReplayGuard>> {
-    let guard = redis_replay::RedisReplayGuard::connect(url, Duration::from_millis(timeout_ms))
+async fn redis_replay_guard(url: &str, timeout: Duration) -> anyhow::Result<Arc<dyn ReplayGuard>> {
+    let guard = redis_replay::RedisReplayGuard::connect(url, timeout)
         .await
         .context("connecting to the replay store")?;
     Ok(Arc::new(guard))
@@ -146,8 +161,53 @@ async fn replay_guard(url: &str, timeout_ms: u64) -> anyhow::Result<Arc<dyn Repl
     clippy::unused_async,
     reason = "matches the signature of the redis variant"
 )]
-async fn replay_guard(_: &str, _: u64) -> anyhow::Result<Arc<dyn ReplayGuard>> {
-    anyhow::bail!("replay tracking needs the `redis` feature")
+async fn redis_replay_guard(_: &str, _: Duration) -> anyhow::Result<Arc<dyn ReplayGuard>> {
+    anyhow::bail!("replay tracking with Redis needs the `redis` feature")
+}
+
+/// Bounds loading the AWS configuration and credentials, and the startup table check.
+#[cfg(feature = "dynamodb")]
+const DYNAMODB_STARTUP_DEADLINE: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "dynamodb")]
+async fn dynamodb_replay_guard(
+    table: &str,
+    timeout: Duration,
+) -> anyhow::Result<(Arc<dyn ReplayGuard>, AbortOnDropHandle<()>)> {
+    let connect = async {
+        let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let source = aws
+            .credentials_provider()
+            .context("no AWS credentials provider is configured")?;
+        let (credentials, refresh) =
+            aws_credentials::RefreshedCredentials::load(source, DYNAMODB_STARTUP_DEADLINE).await?;
+        let client = aws_sdk_dynamodb::Client::from_conf(
+            aws_sdk_dynamodb::config::Builder::from(&aws)
+                .credentials_provider(credentials)
+                .build(),
+        );
+        let guard = dynamodb_replay::DynamoDbReplayGuard::new(client, table, timeout);
+        guard.check_table(DYNAMODB_STARTUP_DEADLINE).await?;
+        anyhow::Ok((guard, refresh))
+    };
+    let (guard, refresh) = tokio::time::timeout(DYNAMODB_STARTUP_DEADLINE, connect)
+        .await
+        .context("timed out")
+        .flatten()
+        .with_context(|| format!("checking the replay table {table}"))?;
+    Ok((Arc::new(guard), refresh))
+}
+
+#[cfg(not(feature = "dynamodb"))]
+#[allow(
+    clippy::unused_async,
+    reason = "matches the signature of the dynamodb variant"
+)]
+async fn dynamodb_replay_guard(
+    _: &str,
+    _: Duration,
+) -> anyhow::Result<(Arc<dyn ReplayGuard>, AbortOnDropHandle<()>)> {
+    anyhow::bail!("replay tracking with DynamoDB needs the `dynamodb` feature")
 }
 
 /// Identifies the sidecar to the JWKS endpoint. Some edges, such as AWS WAF's managed rules,

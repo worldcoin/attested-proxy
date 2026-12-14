@@ -115,10 +115,19 @@ pub struct Config {
     #[arg(long, env = "ATTESTED_PROXY_SHUTDOWN_GRACE_SECS", default_value_t = 45)]
     pub shutdown_grace_secs: u64,
 
-    /// Redis URL for replay tracking (`redis://` or `rediss://`). Without it, a request can be
-    /// replayed until its `created` expires.
+    /// Redis URL for replay tracking (`redis://` or `rediss://`). Without a replay store, a
+    /// request can be replayed until its `created` expires.
     #[arg(long, env = "ATTESTED_PROXY_REPLAY_REDIS_URL")]
     pub replay_redis_url: Option<String>,
+
+    /// DynamoDB table for replay tracking, keyed by the string attribute `binding`. Region and
+    /// credentials come from the standard AWS environment. Exclusive with the Redis URL.
+    #[arg(
+        long,
+        env = "ATTESTED_PROXY_REPLAY_DYNAMODB_TABLE",
+        conflicts_with = "replay_redis_url"
+    )]
+    pub replay_dynamodb_table: Option<String>,
 
     /// Deadline for one replay-store command, in milliseconds.
     #[arg(long, env = "ATTESTED_PROXY_REPLAY_TIMEOUT_MS", default_value_t = 250)]
