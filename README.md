@@ -85,7 +85,7 @@ Every flag has an `ATTESTED_PROXY_*` environment variable; `attested-proxy --hel
 | `ATTESTED_PROXY_MAX_CONNECTIONS` | `1024` | Connections and tunnels together. Beyond it, connections wait in the listen backlog. |
 | `ATTESTED_PROXY_SHUTDOWN_GRACE_SECS` | `45` | How long in-flight work may finish after SIGTERM. |
 | `ATTESTED_PROXY_REPLAY_REDIS_URL` | none | Enables replay tracking (`redis://` or `rediss://`). |
-| `ATTESTED_PROXY_REPLAY_TIMEOUT_MS` | `250` | Deadline for one replay-store command. |
+| `ATTESTED_PROXY_REPLAY_TIMEOUT_MS` | `250` | Deadline for the whole replay claim. |
 
 For example:
 
@@ -196,8 +196,16 @@ that only opens a session, such as Flamingo's WebSocket handshake, usually does 
 
 The replay store must use `maxmemory-policy noeviction`: evicting an unexpired claim allows that
 request to be replayed. Provision enough memory for the acceptance window; when full, writes must
-fail so verification fails closed. Losing claims during a restart or failover also permits replay
-until those requests expire; configure persistence and recovery accordingly.
+fail so verification fails closed.
+
+Restarting a proxy does not restart the recovery window. All replicas use Redis time and share
+one start marker. Only a missing marker starts the window, including the first connection to a
+new store. Protected requests then return `503 nonce_store_unavailable` for the maximum request
+age plus future clock skew (six minutes by default). Unprotected paths remain available.
+
+The guard uses `EVAL` to check the window and record the request in one atomic operation.
+A stale snapshot or replica can retain the marker while losing recent claims. Never
+resume from such a copy until the full window has passed since the last accepted request.
 
 ## Profile notes
 

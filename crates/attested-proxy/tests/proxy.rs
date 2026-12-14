@@ -186,6 +186,69 @@ async fn unprotected_paths_pass_without_a_signature() {
     );
 }
 
+#[cfg(all(unix, feature = "redis"))]
+#[tokio::test]
+#[ignore = "requires a disposable Redis server on target/tmp/replay.sock"]
+async fn empty_redis_blocks_both_replicas_for_the_signature_window() {
+    use attested_proxy::redis_replay::RedisReplayGuard;
+    use redis::AsyncCommands as _;
+
+    let url = concat!("redis+unix://", env!("CARGO_TARGET_TMPDIR"), "/replay.sock");
+    let mut store = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    store.flushdb::<()>().await.unwrap();
+    let client = TestClient::new(Platform::Ios, AUTHORITY);
+    let upstream = Upstream::default();
+    let addr = start_upstream(upstream.clone()).await;
+    let second = Duration::from_secs(1);
+    let replica = async || {
+        let guard = RedisReplayGuard::connect(url, Duration::from_millis(250))
+            .await
+            .unwrap();
+        let verifier = client
+            .verifier()
+            .max_age(second)
+            .max_future_skew(second)
+            .replay_guard(Arc::new(guard))
+            .build()
+            .unwrap();
+        start_proxy_with_verifier(verifier, settings(addr)).await
+    };
+    let (a, b) = tokio::join!(replica(), replica());
+    let signed = client.sign("POST", "/v1/echo", b"{}");
+    let send = async |proxy: &Running| {
+        let mut request = reqwest::Client::new().post(format!("http://{}/v1/echo", proxy.addr));
+        for (name, value) in signed.headers() {
+            request = request.header(name, value);
+        }
+        request.body("{}").send().await.unwrap().status().as_u16()
+    };
+
+    assert_eq!(send(&a).await, 503);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let results = tokio::join!(send(&a), send(&b));
+    assert!(matches!(results, (200, 401) | (401, 200)));
+    store.flushdb::<()>().await.unwrap();
+    assert_eq!(send(&a).await, 503);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(send(&b).await, 503);
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(second).await;
+    let fresh = send_signed(&client, &b, reqwest::Method::POST, "/v1/echo", "{}");
+    assert_eq!(fresh.send().await.unwrap().status(), 200);
+    redis::cmd("CLIENT")
+        .arg("PAUSE")
+        .arg(1000)
+        .query_async::<()>(&mut store)
+        .await
+        .unwrap();
+    assert_eq!(send(&a).await, 503);
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn unsigned_requests_never_reach_the_upstream() {
     let (_, upstream, proxy) = setup().await;
