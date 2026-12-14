@@ -36,8 +36,7 @@ pub struct DynamoDbReplayGuard {
 }
 
 impl DynamoDbReplayGuard {
-    /// Uses `table` through `client`. Each claim, including the SDK's retries, is bounded by
-    /// `timeout`.
+    /// Uses `table` through `client`. Each claim is one attempt, bounded by `timeout`.
     #[must_use]
     pub fn new(client: Client, table: impl Into<String>, timeout: Duration) -> Self {
         Self {
@@ -208,6 +207,17 @@ mod tests {
             body["ConditionExpression"],
             "attribute_not_exists(#binding) OR #expires_at <= :now"
         );
+        assert_eq!(
+            body["ExpressionAttributeNames"],
+            json!({"#binding": "binding", "#expires_at": "expires_at"})
+        );
+        let now: u64 = body["ExpressionAttributeValues"][":now"]["N"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!((before.as_secs()..=after.as_secs()).contains(&now));
     }
 
     #[test]
