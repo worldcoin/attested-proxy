@@ -13,6 +13,7 @@ use anyhow::Context as _;
 use attested_request::{replay::ReplayGuard, token::BoxFuture};
 use aws_sdk_dynamodb::{
     Client,
+    config::retry::RetryConfig,
     operation::put_item::PutItemError,
     types::{AttributeValue, KeyType, ScalarAttributeType, TableDescription},
 };
@@ -21,6 +22,10 @@ use aws_sdk_dynamodb::{
 pub const BINDING_ATTRIBUTE: &str = "binding";
 /// When the claim expires, in Unix seconds. Use it as the table's TTL attribute.
 pub const EXPIRES_AT_ATTRIBUTE: &str = "expires_at";
+
+/// Added to every claim: covers the time between the verifier's freshness check and the claim,
+/// and clock differences between replicas and DynamoDB TTL.
+pub const CLAIM_PADDING: Duration = Duration::from_mins(1);
 
 /// Claims request bindings with a conditional `PutItem`, which is atomic in DynamoDB.
 #[derive(Debug, Clone)]
@@ -87,9 +92,6 @@ impl ReplayGuard for DynamoDbReplayGuard {
     ) -> BoxFuture<'a, Result<bool, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-            let end = now + ttl;
-            // Rounding up keeps the claim for at least `ttl`.
-            let expires_at = end.as_secs() + u64::from(end.subsec_nanos() > 0);
             let put = self
                 .client
                 .put_item()
@@ -97,12 +99,18 @@ impl ReplayGuard for DynamoDbReplayGuard {
                 .item(BINDING_ATTRIBUTE, AttributeValue::S(binding.to_owned()))
                 .item(
                     EXPIRES_AT_ATTRIBUTE,
-                    AttributeValue::N(expires_at.to_string()),
+                    AttributeValue::N(expires_at(now, ttl).to_string()),
                 )
                 .condition_expression("attribute_not_exists(#binding) OR #expires_at <= :now")
                 .expression_attribute_names("#binding", BINDING_ATTRIBUTE)
                 .expression_attribute_names("#expires_at", EXPIRES_AT_ATTRIBUTE)
                 .expression_attribute_values(":now", AttributeValue::N(now.as_secs().to_string()))
+                // A retry could find the row its own first attempt wrote and report a replay.
+                .customize()
+                .config_override(
+                    aws_sdk_dynamodb::config::Builder::default()
+                        .retry_config(RetryConfig::disabled()),
+                )
                 .send();
             match tokio::time::timeout(self.timeout, put).await? {
                 Ok(_) => Ok(true),
@@ -118,6 +126,12 @@ impl ReplayGuard for DynamoDbReplayGuard {
             }
         })
     }
+}
+
+/// Unix seconds, rounded up so the claim lasts at least `ttl` plus [`CLAIM_PADDING`].
+fn expires_at(now: Duration, ttl: Duration) -> u64 {
+    let end = now + ttl + CLAIM_PADDING;
+    end.as_secs() + u64::from(end.subsec_nanos() > 0)
 }
 
 #[cfg(test)]
@@ -188,12 +202,19 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(expires_at >= (before + TTL).as_secs());
-        assert!(expires_at <= (before + TTL).as_secs() + 2);
+        assert!(expires_at > (before + TTL + CLAIM_PADDING).as_secs());
+        assert!(expires_at <= (before + TTL + CLAIM_PADDING).as_secs() + 2);
         assert_eq!(
             body["ConditionExpression"],
             "attribute_not_exists(#binding) OR #expires_at <= :now"
         );
+    }
+
+    #[test]
+    fn expiry_rounds_up_and_includes_the_padding() {
+        let ttl = Duration::from_secs(10);
+        assert_eq!(expires_at(Duration::from_secs(1), ttl), 71);
+        assert_eq!(expires_at(Duration::from_millis(1_001), ttl), 72);
     }
 
     #[tokio::test]
@@ -227,6 +248,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_is_not_retried() {
+        let server = MockServer::start().await;
+        answer("PutItem", dynamo_error(500, "InternalServerError"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = guard(&server, Duration::from_secs(5))
+            .claim("bm9uY2U=", TTL)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn a_slow_table_fails_the_claim_within_the_timeout() {
         let server = MockServer::start().await;
         answer(
@@ -242,7 +277,8 @@ mod tests {
         let result = guard(&server, Duration::from_millis(100))
             .claim("bm9uY2U=", TTL)
             .await;
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

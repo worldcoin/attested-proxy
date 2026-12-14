@@ -204,10 +204,15 @@ permits replay until those requests expire; configure persistence and recovery a
 
 **DynamoDB.** The table's only key is the string partition key `binding`. Enable TTL on the
 number attribute `expires_at` so expired claims are deleted; the proxy overwrites expired claims
-that TTL has not removed yet. Region, endpoint and credentials come from the standard AWS
-environment (`AWS_REGION`, `AWS_ENDPOINT_URL_DYNAMODB`, IRSA or EKS Pod Identity). The proxy
-needs `dynamodb:DescribeTable`, checked once at startup, and `dynamodb:PutItem`. A missing table,
-a different key or denied access stops the proxy at startup.
+that TTL has not removed yet. Claims are kept one minute past the acceptance window, to cover
+verification time and clock differences. Each claim is one conditional `PutItem` without SDK
+retries: a retry could find the first attempt's write and refuse its own request as a replay.
+Region, endpoint and credentials come from the standard AWS environment (`AWS_REGION`,
+`AWS_ENDPOINT_URL_DYNAMODB`, IRSA or EKS Pod Identity). Every replica must write to the same
+Region: a condition is only atomic within one Region of a global table. The proxy needs
+`dynamodb:DescribeTable` and `dynamodb:PutItem`. A missing table, a different key or a denied
+`DescribeTable` stops the proxy at startup; a denied `PutItem` fails requests with
+`nonce_store_unavailable`.
 
 ## Profile notes
 

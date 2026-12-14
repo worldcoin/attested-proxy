@@ -70,6 +70,10 @@ pub struct ProxySettings {
 ///
 /// Returns an error when configuration or local keys are invalid, or either listener fails.
 pub async fn run(config: config::Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.replay_redis_url.is_none() || config.replay_dynamodb_table.is_none(),
+        "configure one replay store, not both"
+    );
     let issuers::TrustedIssuers { tokens, health } = issuers::TrustedIssuers::new(&config)?;
     let mut verifier = Verifier::builder(tokens, &config.authority)
         .scheme(&config.scheme)
@@ -141,6 +145,7 @@ pub async fn run(config: config::Config) -> anyhow::Result<()> {
 
 #[cfg(feature = "redis")]
 async fn redis_replay_guard(url: &str, timeout: Duration) -> anyhow::Result<Arc<dyn ReplayGuard>> {
+    install_crypto_provider();
     let guard = redis_replay::RedisReplayGuard::connect(url, timeout)
         .await
         .context("connecting to the replay store")?;
@@ -156,7 +161,8 @@ async fn redis_replay_guard(_: &str, _: Duration) -> anyhow::Result<Arc<dyn Repl
     anyhow::bail!("replay tracking with Redis needs the `redis` feature")
 }
 
-/// Bounds the startup table check, which also waits for the first AWS credentials.
+/// Bounds loading the AWS configuration and the startup table check, which also waits for the
+/// first credentials.
 #[cfg(feature = "dynamodb")]
 const DYNAMODB_STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -165,15 +171,20 @@ async fn dynamodb_replay_guard(
     table: &str,
     timeout: Duration,
 ) -> anyhow::Result<Arc<dyn ReplayGuard>> {
-    let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let guard = dynamodb_replay::DynamoDbReplayGuard::new(
-        aws_sdk_dynamodb::Client::new(&aws),
-        table,
-        timeout,
-    );
-    guard
-        .check_table(DYNAMODB_STARTUP_DEADLINE)
+    let connect = async {
+        let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let guard = dynamodb_replay::DynamoDbReplayGuard::new(
+            aws_sdk_dynamodb::Client::new(&aws),
+            table,
+            timeout,
+        );
+        guard.check_table(DYNAMODB_STARTUP_DEADLINE).await?;
+        anyhow::Ok(guard)
+    };
+    let guard = tokio::time::timeout(DYNAMODB_STARTUP_DEADLINE, connect)
         .await
+        .context("timed out")
+        .flatten()
         .with_context(|| format!("checking the replay table {table}"))?;
     Ok(Arc::new(guard))
 }
@@ -185,6 +196,13 @@ async fn dynamodb_replay_guard(
 )]
 async fn dynamodb_replay_guard(_: &str, _: Duration) -> anyhow::Result<Arc<dyn ReplayGuard>> {
     anyhow::bail!("replay tracking with DynamoDB needs the `dynamodb` feature")
+}
+
+/// Redis over TLS uses rustls' process default, which rustls cannot pick once the AWS SDK also
+/// enables aws-lc-rs. Keeps a provider already installed by an embedder.
+#[cfg(feature = "redis")]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Identifies the sidecar to the JWKS endpoint. Some edges, such as AWS WAF's managed rules,
@@ -300,6 +318,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(user_agent, USER_AGENT);
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_over_tls_has_a_crypto_provider() {
+        install_crypto_provider();
+        let _ = rustls::ClientConfig::builder();
     }
 
     #[test]
