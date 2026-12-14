@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use aws_credential_types::{
     Credentials,
-    provider::{ProvideCredentials, SharedCredentialsProvider, future},
+    provider::{ProvideCredentials, SharedCredentialsProvider, error::CredentialsError, future},
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -72,7 +72,17 @@ impl ProvideCredentials for RefreshedCredentials {
     where
         Self: 'a,
     {
-        future::ProvideCredentials::ready(Ok(Credentials::clone(&self.current.load())))
+        let current = Credentials::clone(&self.current.load());
+        let expired = current
+            .expiry()
+            .is_some_and(|expiry| expiry <= SystemTime::now());
+        future::ProvideCredentials::ready(if expired {
+            Err(CredentialsError::not_loaded(
+                "the AWS credentials expired and could not be refreshed",
+            ))
+        } else {
+            Ok(current)
+        })
     }
 }
 
@@ -179,6 +189,20 @@ mod tests {
         assert!(format!("{error:#}").contains("timed out"));
         let served = credentials.provide_credentials().await.unwrap();
         assert_eq!(served.access_key_id(), "key-1");
+    }
+
+    #[tokio::test]
+    async fn expired_credentials_are_not_served() {
+        let credentials = RefreshedCredentials {
+            current: Arc::new(ArcSwap::from_pointee(Credentials::new(
+                "key",
+                "secret",
+                None,
+                Some(SystemTime::now() - Duration::from_secs(1)),
+                "test",
+            ))),
+        };
+        assert!(credentials.provide_credentials().await.is_err());
     }
 
     #[test]
