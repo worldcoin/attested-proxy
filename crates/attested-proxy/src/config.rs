@@ -120,6 +120,15 @@ pub struct Config {
     #[arg(long, env = "ATTESTED_PROXY_REPLAY_REDIS_URL")]
     pub replay_redis_url: Option<String>,
 
+    /// DynamoDB table for replay tracking, keyed by the string attribute `binding`. Region and
+    /// credentials come from the standard AWS environment. Exclusive with the Redis URL.
+    #[arg(
+        long,
+        env = "ATTESTED_PROXY_REPLAY_DYNAMODB_TABLE",
+        conflicts_with = "replay_redis_url"
+    )]
+    pub replay_dynamodb_table: Option<String>,
+
     /// Deadline for one replay-store command, in milliseconds.
     #[arg(long, env = "ATTESTED_PROXY_REPLAY_TIMEOUT_MS", default_value_t = 250)]
     pub replay_timeout_ms: u64,

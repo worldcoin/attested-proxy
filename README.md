@@ -84,7 +84,8 @@ Every flag has an `ATTESTED_PROXY_*` environment variable; `attested-proxy --hel
 | `ATTESTED_PROXY_UPSTREAM_RESPONSE_TIMEOUT_SECS` | `60` | Deadline for upstream response headers. Open tunnels have none; the upstream owns their idle timeout. |
 | `ATTESTED_PROXY_MAX_CONNECTIONS` | `1024` | Connections and tunnels together. Beyond it, connections wait in the listen backlog. |
 | `ATTESTED_PROXY_SHUTDOWN_GRACE_SECS` | `45` | How long in-flight work may finish after SIGTERM. |
-| `ATTESTED_PROXY_REPLAY_REDIS_URL` | none | Enables replay tracking (`redis://` or `rediss://`). |
+| `ATTESTED_PROXY_REPLAY_REDIS_URL` | none | Enables replay tracking in Redis (`redis://` or `rediss://`). |
+| `ATTESTED_PROXY_REPLAY_DYNAMODB_TABLE` | none | Enables replay tracking in this DynamoDB table. Exclusive with the Redis URL. |
 | `ATTESTED_PROXY_REPLAY_TIMEOUT_MS` | `250` | Deadline for one replay-store command. |
 
 For example:
@@ -191,13 +192,22 @@ upstream) are logged at `warn`. Tokens, signatures and bodies are never logged.
 `created` bounds how long a captured request can be replayed (five minutes by default). Replay
 tracking additionally refuses a second use inside that window, at the cost of a store on the
 request path that must be up for any request to succeed. It is off unless
-`ATTESTED_PROXY_REPLAY_REDIS_URL` is set. A route whose effect can be repeated needs it; a route
-that only opens a session, such as Flamingo's WebSocket handshake, usually does not.
+`ATTESTED_PROXY_REPLAY_REDIS_URL` or `ATTESTED_PROXY_REPLAY_DYNAMODB_TABLE` is set. A route whose
+effect can be repeated needs it; a route that only opens a session, such as Flamingo's WebSocket
+handshake, usually does not. Both stores are built by default, behind the `redis` and `dynamodb`
+features.
 
-The replay store must use `maxmemory-policy noeviction`: evicting an unexpired claim allows that
-request to be replayed. Provision enough memory for the acceptance window; when full, writes must
-fail so verification fails closed. Losing claims during a restart or failover also permits replay
-until those requests expire; configure persistence and recovery accordingly.
+**Redis.** The replay store must use `maxmemory-policy noeviction`: evicting an unexpired claim
+allows that request to be replayed. Provision enough memory for the acceptance window; when full,
+writes must fail so verification fails closed. Losing claims during a restart or failover also
+permits replay until those requests expire; configure persistence and recovery accordingly.
+
+**DynamoDB.** The table's only key is the string partition key `binding`. Enable TTL on the
+number attribute `expires_at` so expired claims are deleted; the proxy overwrites expired claims
+that TTL has not removed yet. Region, endpoint and credentials come from the standard AWS
+environment (`AWS_REGION`, `AWS_ENDPOINT_URL_DYNAMODB`, IRSA or EKS Pod Identity). The proxy
+needs `dynamodb:DescribeTable`, checked once at startup, and `dynamodb:PutItem`. A missing table,
+a different key or denied access stops the proxy at startup.
 
 ## Profile notes
 
