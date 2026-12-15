@@ -85,5 +85,5 @@ jobs:
         run: |
           tag="attested-proxy/v$VERSION"
           printf 'Image: %s@%s\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/body.md"
-          gh release create --draft --target "$RELEASE_SHA" -t "$tag" \
+          gh release create --repo "$GITHUB_REPOSITORY" --draft --target "$RELEASE_SHA" -t "$tag" \
             -F "$RUNNER_TEMP/body.md" "$tag"
