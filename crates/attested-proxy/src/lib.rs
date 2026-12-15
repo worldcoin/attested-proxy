@@ -51,7 +51,7 @@ pub struct ProxySettings {
     pub unprotected_paths: Vec<String>,
     /// Bounds on reading a request body before verification.
     pub body_limits: attested_request_tower::BodyLimits,
-    /// Deadline for receiving a request's headers.
+    /// Deadline for request headers and idle time between HTTP/2 streams.
     pub header_read_timeout: Duration,
     /// Deadline for connecting to the upstream.
     pub upstream_connect_timeout: Duration,

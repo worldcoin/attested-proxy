@@ -13,7 +13,10 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::{conn::auto, graceful::GracefulShutdown},
 };
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::{Layer as _, ServiceExt as _};
 
@@ -126,13 +129,27 @@ impl Proxy {
             };
             let slot = ConnectionSlot(Arc::new(std::sync::Mutex::new(Some(slot))));
             let router = self.router.clone();
-            let headers_received = CancellationToken::new();
-            let first_request = headers_received.clone();
+            let (activity, idle) = watch::channel(Some(0));
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
-                first_request.cancel();
+                let stream = ActiveStream::start(&activity, request.version());
                 request.extensions_mut().insert(slot.clone());
                 let router = router.clone();
-                async move { Ok::<_, Infallible>(router.route(request).await) }
+                async move {
+                    let response = router.route(request).await;
+                    let response = if let Some(stream) = stream {
+                        response.map(|body| {
+                            // Keep the stream active through the last response frame or cancellation.
+                            body.map_frame(move |frame| {
+                                let _keep_alive = &stream;
+                                frame
+                            })
+                            .boxed_unsync()
+                        })
+                    } else {
+                        response
+                    };
+                    Ok::<_, Infallible>(response)
+                }
             });
             let connection = builder
                 .serve_connection_with_upgrades(TokioIo::new(stream), service)
@@ -145,11 +162,7 @@ impl Proxy {
                 active.increment(1);
                 // Errors here are clients misbehaving or going away; hyper already answered.
                 let _ = force_shutdown
-                    .run_until_cancelled(with_initial_header_timeout(
-                        connection,
-                        headers_received,
-                        header_timeout,
-                    ))
+                    .run_until_cancelled(with_idle_timeout(connection, idle, header_timeout))
                     .await;
                 active.decrement(1);
             });
@@ -183,19 +196,50 @@ impl Proxy {
     }
 }
 
-/// Bounds protocol detection and the first request's headers, before Hyper's HTTP/1 timer applies.
-async fn with_initial_header_timeout<T>(
+/// Count concurrent HTTP/2 streams. After the first HTTP/1 request, Hyper owns the timer.
+struct ActiveStream(watch::Sender<Option<usize>>);
+
+impl ActiveStream {
+    fn start(activity: &watch::Sender<Option<usize>>, version: http::Version) -> Option<Self> {
+        if version != http::Version::HTTP_2 {
+            activity.send_replace(None);
+            return None;
+        }
+        activity.send_modify(|count| *count = count.map(|n| n + 1));
+        Some(Self(activity.clone()))
+    }
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.map(|n| n - 1));
+    }
+}
+
+/// Bound protocol detection, initial headers and idle gaps between HTTP/2 streams.
+async fn with_idle_timeout<T>(
     connection: impl Future<Output = T>,
-    headers_received: CancellationToken,
+    mut activity: watch::Receiver<Option<usize>>,
     timeout: Duration,
 ) -> Option<T> {
     tokio::pin!(connection);
-    tokio::select! {
-        result = &mut connection => Some(result),
-        () = headers_received.cancelled() => Some(connection.await),
-        () = tokio::time::sleep(timeout) => {
-            metrics::counter!("attested_proxy.connections.header_timeout").increment(1);
-            None
+    loop {
+        let count = *activity.borrow_and_update();
+        let Some(count) = count else {
+            return Some(connection.await);
+        };
+        tokio::select! {
+            biased;
+            result = &mut connection => return Some(result),
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    return Some(connection.await);
+                }
+            }
+            () = tokio::time::sleep(timeout), if count == 0 => {
+                metrics::counter!("attested_proxy.connections.header_timeout").increment(1);
+                return None;
+            }
         }
     }
 }
@@ -228,10 +272,9 @@ pub async fn serve_admin(
             () = &mut shutdown => return Ok(()),
         };
         let ready = Arc::clone(&ready);
-        let headers_received = CancellationToken::new();
-        let first_request = headers_received.clone();
+        let (activity, idle) = watch::channel(Some(0));
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-            first_request.cancel();
+            let _stream = ActiveStream::start(&activity, request.version());
             let status = match request.uri().path() {
                 "/health" => StatusCode::OK,
                 "/ready" if ready() => StatusCode::OK,
@@ -248,9 +291,9 @@ pub async fn serve_admin(
                 .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(5));
-            let _ = with_initial_header_timeout(
+            let _ = with_idle_timeout(
                 builder.serve_connection(TokioIo::new(stream), service),
-                headers_received,
+                idle,
                 Duration::from_secs(5),
             )
             .await;

@@ -82,7 +82,7 @@ pub struct Config {
     )]
     pub body_read_timeout_secs: u64,
 
-    /// Deadline for receiving a request's headers, in seconds.
+    /// Deadline for request headers and idle time between HTTP/2 streams, in seconds.
     #[arg(
         long,
         env = "ATTESTED_PROXY_HEADER_READ_TIMEOUT_SECS",

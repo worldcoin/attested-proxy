@@ -79,7 +79,7 @@ Every flag has an `ATTESTED_PROXY_*` environment variable; `attested-proxy --hel
 | `ATTESTED_PROXY_MAX_FUTURE_SKEW_SECS` | `60` | Furthest-ahead accepted `created`. |
 | `ATTESTED_PROXY_MAX_BODY_BYTES` | `1048576` | Largest body verified. |
 | `ATTESTED_PROXY_BODY_READ_TIMEOUT_SECS` | `10` | Deadline for the request body. |
-| `ATTESTED_PROXY_HEADER_READ_TIMEOUT_SECS` | `10` | Deadline for the request headers. |
+| `ATTESTED_PROXY_HEADER_READ_TIMEOUT_SECS` | `10` | Deadline for request headers and idle time between HTTP/2 streams. |
 | `ATTESTED_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS` | `2000` | Deadline for connecting upstream. |
 | `ATTESTED_PROXY_UPSTREAM_RESPONSE_TIMEOUT_SECS` | `60` | Deadline for upstream response headers. Open tunnels have none; the upstream owns their idle timeout. |
 | `ATTESTED_PROXY_MAX_CONNECTIONS` | `1024` | Connections and tunnels together. Beyond it, connections wait in the listen backlog. |

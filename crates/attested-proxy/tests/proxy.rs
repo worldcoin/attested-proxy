@@ -640,6 +640,54 @@ async fn shutdown_grace_closes_in_flight_requests() {
 }
 
 #[tokio::test]
+async fn http2_idle_timeout_waits_for_the_last_stream() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt as _, Empty};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let client = TestClient::new(Platform::Ios, AUTHORITY);
+    let upstream = start_upstream(Upstream::default()).await;
+    let proxy = start_proxy(
+        &client,
+        ProxySettings {
+            header_read_timeout: Duration::from_millis(150),
+            unprotected_paths: vec!["/health".into(), "/v1/slow".into()],
+            ..settings(upstream)
+        },
+    )
+    .await;
+    let stream = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection = tokio::spawn(connection);
+    let request = |path| {
+        http::Request::builder()
+            .uri(format!("http://{}{path}", proxy.addr))
+            .body(Empty::new())
+            .unwrap()
+    };
+
+    let slow = sender.send_request(request("/v1/slow"));
+    let fast = sender.send_request(request("/health")).await.unwrap();
+    assert_eq!(fast.status(), 200);
+    fast.into_body().collect().await.unwrap();
+    // The upstream deadline is longer than the idle timeout.
+    let response = slow.await.unwrap();
+    assert_eq!(response.status(), 504);
+    response.into_body().collect().await.unwrap();
+    // Hyper may report EOF or a connection error when the server closes the socket.
+    let _closed = tokio::time::timeout(Duration::from_secs(2), connection)
+        .await
+        .expect("idle HTTP/2 connection stayed open")
+        .unwrap();
+    assert!(sender.is_closed());
+}
+
+#[tokio::test]
 async fn http2_requests_work_and_close_at_shutdown_deadline() {
     use bytes::Bytes;
     use http_body_util::{BodyExt as _, Empty};
